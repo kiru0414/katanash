@@ -116,19 +116,346 @@ fi
 \\builtin export MKSH
 
 # prompts
-PS4='[$EPOCHREALTIME] '; PS1='#'; (( USER_ID )) && PS1='$'; PS1=$'\001\r''${|
-	\\builtin typeset e=$? hn=${HOSTNAME:-nil}
+PS4='[$EPOCHREALTIME] '
+#
+# TrueColor gradient prompt and zero-fork git branch lookup.  Everything
+# here runs with shell builtins only: no git/sed/awk/printf/bc/tput forks
+# in the prompt path or in the theme path.
+#
+# The non-printing delimiter is the first character of PS1, which is
+# followed by CR (see pprompt() in lex.c): every occurrence of that same
+# character toggles “do not count this for the prompt width”.  This shell
+# uses ^A ($'\001'), so each SGR sequence is wrapped as ^A...^A.
+_dot_mkshrc_grad_steps=64
+_dot_mkshrc_grad_default_start='#ff007f'
+_dot_mkshrc_grad_default_end='#00d4ff'
+_dot_mkshrc_grad_start=$_dot_mkshrc_grad_default_start
+_dot_mkshrc_grad_end=$_dot_mkshrc_grad_default_end
+_dot_mkshrc_grad_reset=$'\001\e[0m\001'
+_dot_mkshrc_grad_err=$'\001\e[1;31m\001'
 
-	(( !!e )) || REPLY+="$e|"
-	REPLY+=${USER:-?}@${hn%%.*}:
+# Validate #rrggbb (or expand #rgb) using pattern matching only.
+# Sets REPLY to the six-digit form, returns nonzero when invalid.
+function _dot_mkshrc_grad_hex6 {
+	\\builtin typeset h=${1:-}
 
-	\\builtin typeset d=${PWD:-?}/ p=~; [[ $p = ?(*/) ]] || d=${d/#$p\//\~/}
-	d=${d%/}; \\builtin typeset m=${%d} n p=...; (( m > 0 )) || m=${#d}
+	case $h in
+	(\#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
+		;;
+	(\#[0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
+		h=${h#\#}
+		h='#'${h:0:1}${h:0:1}${h:1:1}${h:1:1}${h:2:1}${h:2:1}
+		;;
+	(*)
+		\\builtin return 1
+		;;
+	esac
+	REPLY=$h
+	return 0
+}
+
+# Precompute a fixed palette of delimiter-wrapped SGR sequences.  The
+# per-character interpolation at render time then only needs an index.
+function _dot_mkshrc_grad_build {
+	\\builtin typeset -i10 i r g b sr sg sb er eg eb
+	\\builtin typeset -i10 n=${_dot_mkshrc_grad_steps}
+	\\builtin typeset hs=${_dot_mkshrc_grad_start#\#} he=${_dot_mkshrc_grad_end#\#}
+
+	(( sr = 16#${hs:0:2}, sg = 16#${hs:2:2}, sb = 16#${hs:4:2} ))
+	(( er = 16#${he:0:2}, eg = 16#${he:2:2}, eb = 16#${he:4:2} ))
+
+	\\builtin set -A _dot_mkshrc_grad_codes
+	i=0
+	while (( i < n )); do
+		if (( n > 1 )); then
+			(( r = sr + (er - sr) * i / (n - 1) ))
+			(( g = sg + (eg - sg) * i / (n - 1) ))
+			(( b = sb + (eb - sb) * i / (n - 1) ))
+		else
+			r=$sr; g=$sg; b=$sb
+		fi
+		_dot_mkshrc_grad_codes[i]=$'\001\e[38;2;'"$r;$g;$b"$'m\001'
+		(( ++i ))
+	done
+}
+
+# Colour a single line of printable text.  ${#s}/${s:i:1} are character
+# aware in UTF mode, so multibyte glyphs are never split by an escape.
+function _dot_mkshrc_grad_emit {
+	\\builtin typeset s=$1 out=
+	\\builtin typeset -i i n k
+
+	n=${#s}
+	i=0
+	while (( i < n )); do
+		if (( n > 1 )); then
+			(( k = i * (_dot_mkshrc_grad_steps - 1) / (n - 1) ))
+		else
+			k=0
+		fi
+		out+=${_dot_mkshrc_grad_codes[k]}${s:i:1}
+		(( ++i ))
+	done
+	REPLY=$out$_dot_mkshrc_grad_reset
+}
+
+# Find the current git branch without forking.  Handles a normal repo,
+# subdirectories, .git files (worktrees/submodules) and detached HEAD.
+function _dot_mkshrc_git_branch {
+	\\builtin typeset d=${1:-${PWD:-.}} head= line gd
+	REPLY=
+
+	case $d in
+	(/*) ;;
+	(*) d=${PWD:-.}/$d ;;
+	esac
+	case $d in
+	(/*) ;;
+	(*) d=/ ;;
+	esac
+	while [[ $d = ?(*/) && $d != / ]]; do
+		d=${d%/}
+	done
+
+	while :; do
+		if [[ -f $d/.git/HEAD ]]; then
+			head=$d/.git/HEAD
+		elif [[ -f $d/.git ]]; then
+			line=
+			\\builtin read -r line <"$d/.git" 2>/dev/null || line=
+			line=${line%$'\r'}
+			case $line in
+			(gitdir:\ *)
+				gd=${line#gitdir: }
+				case $gd in
+				(/*) ;;
+				(*) gd=$d/$gd ;;
+				esac
+				[[ -f $gd/HEAD ]] && head=$gd/HEAD
+				;;
+			esac
+		fi
+		[[ -n $head ]] && \\builtin break
+		[[ $d = / ]] && \\builtin return 0
+		case $d in
+		(/?*) d=${d%/*}; [[ -n $d ]] || d=/ ;;
+		(*) d=/ ;;
+		esac
+	done
+
+	line=
+	\\builtin read -r line <"$head" 2>/dev/null || \\builtin return 0
+	line=${line%$'\r'}
+	case $line in
+	(ref:\ refs/heads/*)
+		REPLY=${line#ref: refs/heads/}
+		;;
+	(ref:\ *)
+		REPLY=${line#ref: }
+		REPLY=${REPLY##*/}
+		;;
+	([0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F]*)
+		REPLY=${line:0:7}
+		;;
+	esac
+	# a branch name cannot contain control characters, but be safe
+	REPLY=${REPLY//$'\001'/}
+	return 0
+}
+
+# Load “start #rrggbb” / “end #rrggbb” from a theme file.  The file is
+# parsed, never sourced, so a malformed file cannot execute code.
+function _dot_mkshrc_grad_load {
+	\\builtin typeset file=${1:-} k v
+
+	[[ -n $file && -f $file ]] || \\builtin return 0
+	while \\builtin read -r k v; do
+		v=${v%$'\r'}
+		case $k in
+		(start)	_dot_mkshrc_grad_hex6 "$v" && \
+			    _dot_mkshrc_grad_start=$REPLY ;;
+		(end)	_dot_mkshrc_grad_hex6 "$v" && \
+			    _dot_mkshrc_grad_end=$REPLY ;;
+		esac
+	done <"$file"
+	return 0
+}
+
+function _dot_mkshrc_grad_save {
+	\\builtin typeset dir=${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/mksh
+	\\builtin typeset file=$dir/theme
+
+	if [[ ! -d $dir ]]; then
+		# the only fork in this whole file, and only on explicit save
+		\\builtin command mkdir -p -- "$dir" || \\builtin return 1
+	fi
+	{
+		\\builtin print -r -- '# mksh gradient theme'
+		\\builtin print -r -- "start $_dot_mkshrc_grad_start"
+		\\builtin print -r -- "end $_dot_mkshrc_grad_end"
+	} >"$file" || \\builtin return 1
+	return 0
+}
+
+function _dot_mkshrc_grad_preset {
+	case ${1:-} in
+	(cyber)
+		_dot_mkshrc_grad_p_start='#ff007f'
+		_dot_mkshrc_grad_p_end='#00d4ff'
+		;;
+	(sunset)
+		_dot_mkshrc_grad_p_start='#ff7e5f'
+		_dot_mkshrc_grad_p_end='#feb47b'
+		;;
+	(matrix)
+		_dot_mkshrc_grad_p_start='#00ff41'
+		_dot_mkshrc_grad_p_end='#005f00'
+		;;
+	(mono)
+		_dot_mkshrc_grad_p_start='#d0d0d0'
+		_dot_mkshrc_grad_p_end='#707070'
+		;;
+	(*)
+		\\builtin return 1
+		;;
+	esac
+	return 0
+}
+
+function _dot_mkshrc_grad_sample {
+	\\builtin typeset name=$1
+
+	_dot_mkshrc_grad_emit '========'
+	\\builtin print -r -- \
+	    "${_dot_mkshrc_grad_codes[0]}$name$_dot_mkshrc_grad_reset $REPLY"
+}
+
+function _dot_mkshrc_grad_show {
+	\\builtin print -r -- \
+	    "start=$_dot_mkshrc_grad_start end=$_dot_mkshrc_grad_end"
+	_dot_mkshrc_grad_sample sample
+}
+
+function _dot_mkshrc_grad_list {
+	\\builtin typeset s=$_dot_mkshrc_grad_start e=$_dot_mkshrc_grad_end n
+
+	for n in cyber sunset matrix mono; do
+		_dot_mkshrc_grad_preset "$n" || \\builtin continue
+		_dot_mkshrc_grad_start=$_dot_mkshrc_grad_p_start
+		_dot_mkshrc_grad_end=$_dot_mkshrc_grad_p_end
+		_dot_mkshrc_grad_build
+		_dot_mkshrc_grad_sample "$n"
+	done
+	_dot_mkshrc_grad_start=$s
+	_dot_mkshrc_grad_end=$e
+	_dot_mkshrc_grad_build
+	return 0
+}
+
+function grad {
+	\\builtin typeset a= b=
+
+	case ${1:-} in
+	('')
+		_dot_mkshrc_grad_show
+		return 0
+		;;
+	(list)
+		_dot_mkshrc_grad_list
+		return 0
+		;;
+	(save)
+		_dot_mkshrc_grad_save
+		return $?
+		;;
+	(reset)
+		a=$_dot_mkshrc_grad_default_start
+		b=$_dot_mkshrc_grad_default_end
+		;;
+	(preset)
+		if (( $# != 2 )) || ! _dot_mkshrc_grad_preset "$2"; then
+			\\builtin print -ru2 'Usage: grad preset cyber|sunset|matrix|mono'
+			return 2
+		fi
+		a=$_dot_mkshrc_grad_p_start
+		b=$_dot_mkshrc_grad_p_end
+		;;
+	(*)
+		if (( $# != 2 )); then
+			\\builtin print -ru2 \
+			    'Usage: grad [<start> <end>|preset <name>|list|save|reset]'
+			return 2
+		fi
+		a=$1
+		b=$2
+		;;
+	esac
+
+	if ! _dot_mkshrc_grad_hex6 "$a"; then
+		\\builtin print -ru2 "grad: invalid colour: $a"
+		return 1
+	fi
+	a=$REPLY
+	if ! _dot_mkshrc_grad_hex6 "$b"; then
+		\\builtin print -ru2 "grad: invalid colour: $b"
+		return 1
+	fi
+	b=$REPLY
+
+	_dot_mkshrc_grad_start=$a
+	_dot_mkshrc_grad_end=$b
+	_dot_mkshrc_grad_build
+	return 0
+}
+
+# saved theme (parsed, never sourced); defaults win only when absent
+_dot_mkshrc_grad_load \
+    "${XDG_CONFIG_HOME:-${HOME:-/nonexistent}/.config}/mksh/theme"
+_dot_mkshrc_grad_build
+
+function _dot_mkshrc_prompt {
+	\\builtin typeset e=$1 txt= br d p hn u
+	\\builtin typeset -i m n
+
+	_dot_mkshrc_git_branch "${PWD:-?}"
+	br=${REPLY//$'\001'/}
+
+	hn=${HOSTNAME:-nil}
+	u=${USER:-?}
+	u=${u//$'\001'/}
+	hn=${hn%%.*}
+	hn=${hn//$'\001'/}
+	txt=$u@$hn:
+
+	d=${PWD:-?}/
+	p=~
+	[[ $p = ?(*/) ]] || d=${d/#$p\//\~/}
+	d=${d%/}
+	d=${d//$'\001'/}
+	m=${%d}
+	(( m > 0 )) || m=${#d}
 	(( m > (n = (COLUMNS/3 < 7 ? 7 : COLUMNS/3)) )) && d=${d:(-n)} || p=
-	REPLY+=$p$d
+	txt+=$p$d
+	[[ -n $br ]] && txt+=" ($br)"
 
+	if (( USER_ID )); then
+		txt+='$ '
+	else
+		txt+='# '
+	fi
+
+	_dot_mkshrc_grad_emit "$txt"
+	(( e )) && REPLY=$_dot_mkshrc_grad_err"$e|"$REPLY
+	return 0
+}
+
+PS1=$'\001\r''${|
+	\\builtin typeset e=$?
+	# keep a literal hash here: main.c leaves a root prompt alone if
+	# its PS1 value contains one, and this comment is never displayed
+	\_dot_mkshrc_prompt "$e"
 	\\builtin return $e
-} '"$PS1 "
+}'
 
 # utilities
 \\builtin alias doch='sudo mksh -c "$(\\builtin fc -ln -1)"'
@@ -602,6 +929,7 @@ function enable {
 	i_func[nfunc++]=Lbafh_add
 	i_func[nfunc++]=Lbafh_finish
 	i_func[nfunc++]=Lstripcom
+	i_func[nfunc++]=grad
 	i_func[nfunc++]=enable
 
 	# collect all identifiers, sorted ASCIIbetically
@@ -720,5 +1048,14 @@ done
 #[[ ${LC_ALL:-${LC_CTYPE:-${LANG:-}}} = *[Uu][Tt][Ff]?(-)8* ]] || \\builtin set +U
 
 \\builtin unset p
+
+# Bind Tab / Shift-Tab to cyclic menu completion if this shell has it
+# (older binaries lack these editing commands, so check bind -l first;
+# this is a one-off check at startup, not part of the prompt loop).
+if [[ -o interactive ]] && \
+    [[ $'\n'$(\\builtin bind -l 2>/dev/null)$'\n' = *$'\n'menu-complete$'\n'* ]]; then
+	\\builtin bind '^I=menu-complete' 2>/dev/null
+	\\builtin bind '^[[Z=menu-complete-backward' 2>/dev/null
+fi
 
 \: place customisations above this line

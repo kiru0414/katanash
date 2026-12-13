@@ -1094,6 +1094,8 @@ static int x_fold_case(int, kui);
 static char *x_lastcp(void);
 static void x_lastpos(void);
 static void do_complete(int, Comp_type);
+static void do_menu_complete(int);
+static void x_comp_menu_reset(void);
 static size_t x_nb2nc(size_t);
 
 static int unget_char = -1;
@@ -1159,7 +1161,7 @@ static struct x_defbindings const x_defbindings[] = {
 	{ XFUNC_comment,		1,	'#'	},
 	{ XFUNC_transpose,		0,  CTRL_T	},
 	{ XFUNC_complete,		1,  CTRL_BO	},
-	{ XFUNC_comp_list,		0,  CTRL_I	},
+	{ XFUNC_comp_menu,		0,  CTRL_I	},
 	{ XFUNC_comp_list,		1,	'='	},
 	{ XFUNC_enumerate,		1,	'?'	},
 	{ XFUNC_expand,			1,	'*'	},
@@ -1215,6 +1217,7 @@ static struct x_defbindings const x_defbindings[] = {
 	{ XFUNC_del_char,		2,	'P'	},
 	{ XFUNC_search_hist_up | 0x80,	2,	'5'	},
 	{ XFUNC_search_hist_dn | 0x80,	2,	'6'	},
+	{ XFUNC_comp_menu_back,		2,	'Z'	},
 #endif
 	/* PC scancodes */
 #if !defined(MKSH_SMALL) || defined(__OS2__)
@@ -1250,6 +1253,41 @@ x_nb2nc(size_t nb)
 	for (cp = xcp; cp < (xcp + nb); ++nc)
 		cp += ez_mbtoc(NULL, cp);
 	return (nc);
+}
+
+/*
+ * State for cyclic menu completion (menu-complete / menu-complete-backward).
+ * Candidates and the currently shown text live in the AEDIT area so they
+ * survive across editor commands; they are released by x_comp_menu_reset().
+ */
+static struct {
+	char **words;		/* candidate list, AEDIT */
+	char *shown;		/* text currently inserted, AEDIT */
+	size_t shown_len;	/* bytes in shown */
+	int nwords;		/* number of candidates */
+	int index;		/* current candidate, -1 = common prefix */
+	int start;		/* offset of inserted text in xbuf */
+	Wahr active;
+} comp_menu;
+
+static void
+x_comp_menu_reset(void)
+{
+	int i;
+
+	if (comp_menu.words) {
+		for (i = 0; i < comp_menu.nwords; i++)
+			afree(comp_menu.words[i], AEDIT);
+		afree(comp_menu.words, AEDIT);
+	}
+	afree(comp_menu.shown, AEDIT);
+	comp_menu.words = NULL;
+	comp_menu.shown = NULL;
+	comp_menu.shown_len = 0;
+	comp_menu.nwords = 0;
+	comp_menu.index = -1;
+	comp_menu.start = 0;
+	comp_menu.active = Nee;
 }
 
 static void
@@ -1342,6 +1380,7 @@ x_emacs(char *buf)
 	x_curprefix = 0;
 	x_histmcp = x_histp = histptr + 1;
 	x_last_command = XFUNC_error;
+	x_comp_menu_reset();
 
 	xx_cols = x_cols;
 	x_adj_ok = Nee;
@@ -1364,8 +1403,10 @@ x_emacs(char *buf)
 	editmode = 1;
 	while (/* CONSTCOND */ 1) {
 		x_flush();
-		if ((c = x_e_getc()) < 0)
+		if ((c = x_e_getc()) < 0) {
+			x_comp_menu_reset();
 			return (-1);
+		}
 
 		f = x_curprefix == X_NOTAB ? XFUNC_insert :
 		    X_KTAB(x_curprefix, c);
@@ -1380,6 +1421,15 @@ x_emacs(char *buf)
 		if (macroptr && f == XFUNC_ins_string)
 			f = XFUNC_insert;
 #endif
+
+		/*
+		 * Any command other than menu completion invalidates the
+		 * candidate list; prefix keys are exempt so the escape
+		 * sequence for Shift-Tab can reach its function first.
+		 */
+		if (!(x_ftab[f].xf_flags & XF_PREFIX) &&
+		    f != XFUNC_comp_menu && f != XFUNC_comp_menu_back)
+			x_comp_menu_reset();
 
 		if (!(x_ftab[f].xf_flags & XF_PREFIX) &&
 		    x_last_command != XFUNC_set_arg) {
@@ -2862,6 +2912,20 @@ x_comp_list(int c MKSH_A_UNUSED)
 }
 
 static int
+x_comp_menu(int c MKSH_A_UNUSED)
+{
+	do_menu_complete(1);
+	return (KSTD);
+}
+
+static int
+x_comp_menu_back(int c MKSH_A_UNUSED)
+{
+	do_menu_complete(-1);
+	return (KSTD);
+}
+
+static int
 x_expand(int c MKSH_A_UNUSED)
 {
 	char **words;
@@ -2979,6 +3043,162 @@ do_complete(
 	}
 
 	x_free_words(nwords, words);
+}
+
+/* replace [start, start+olen) with word, redrawing the line */
+static Wahr
+x_comp_menu_show(int start, size_t olen, const char *word, size_t wlen)
+{
+	x_goto(xbuf + start);
+	if (olen)
+		x_delete(x_nb2nc(olen), Nee);
+	if (x_escape(word, wlen, x_do_ins) < 0) {
+		x_e_putb(KSH_BEL);
+		x_adjust();
+		return (Nee);
+	}
+	x_adjust();
+	return (Ja);
+}
+
+/* remember the bytes actually inserted, for the validity check */
+static void
+x_comp_menu_capture(void)
+{
+	size_t len = (size_t)(xcp - (xbuf + comp_menu.start));
+
+	afree(comp_menu.shown, AEDIT);
+	comp_menu.shown = NULL;
+	comp_menu.shown_len = len;
+	if (len) {
+		comp_menu.shown = alloc(len + 1, AEDIT);
+		memcpy(comp_menu.shown, xbuf + comp_menu.start, len);
+		comp_menu.shown[len] = '\0';
+	}
+}
+
+/* is the buffer still exactly what this completion session put there? */
+static Wahr
+x_comp_menu_valid(void)
+{
+	if (!comp_menu.active || comp_menu.words == NULL)
+		return (Nee);
+	if (comp_menu.start < 0 ||
+	    (size_t)(xep - xbuf) < (size_t)comp_menu.start + comp_menu.shown_len)
+		return (Nee);
+	if (xcp != xbuf + comp_menu.start + comp_menu.shown_len)
+		return (Nee);
+	if (comp_menu.shown_len && memcmp(xbuf + comp_menu.start,
+	    comp_menu.shown, comp_menu.shown_len))
+		return (Nee);
+	return (Ja);
+}
+
+static void
+x_comp_menu_step(int dir)
+{
+	int i, n = comp_menu.nwords;
+	size_t wlen;
+
+	if (dir > 0)
+		i = (comp_menu.index + 1 >= n) ? 0 : comp_menu.index + 1;
+	else
+		i = (comp_menu.index <= 0) ? n - 1 : comp_menu.index - 1;
+	comp_menu.index = i;
+	wlen = strlen(comp_menu.words[i]);
+	if (!x_comp_menu_show(comp_menu.start, comp_menu.shown_len,
+	    comp_menu.words[i], wlen)) {
+		x_comp_menu_reset();
+		return;
+	}
+	x_comp_menu_capture();
+}
+
+/*
+ * Tab / Shift-Tab completion.  The first press extends to the longest
+ * common prefix (like complete-list) and starts a session; further
+ * presses replace that text with the next / previous candidate.
+ */
+static void
+do_menu_complete(int dir)
+{
+	char **words;
+	char *unescaped;
+	int flags = XCF_COMMAND_FILE;
+	int start, end, nwords, nlen, olen, i;
+	size_t wlen, typed_len;
+	Wahr completed;
+
+	if (comp_menu.active && x_comp_menu_valid()) {
+		x_comp_menu_step(dir);
+		return;
+	}
+	x_comp_menu_reset();
+
+	nwords = x_cf_glob(&flags, xbuf, xep - xbuf, xcp - xbuf,
+	    &start, &end, &words);
+	if (nwords == 0) {
+		x_e_putb(KSH_BEL);
+		return;
+	}
+	olen = end - start;
+
+	if (nwords == 1) {
+		/* exactly as complete: insert and append space/slash */
+		wlen = strlen(words[0]);
+		if (x_comp_menu_show(start, (size_t)olen, words[0], wlen)) {
+			if (!mksh_cdirsep(words[0][wlen - 1])) {
+				if (flags & XCF_IS_HOMEDIR)
+					x_ins("/");
+				else if (!(flags & XCF_IS_NOSPACE))
+					x_ins(T1space);
+			}
+		}
+		x_free_words(nwords, words);
+		return;
+	}
+
+	/* is the typed word a prefix of the matches (not a pattern)? */
+	strndupx(unescaped, xbuf + start, olen, ATEMP);
+	unescaped = x_glob_hlp_tilde_and_rem_qchar(unescaped, Ja);
+	typed_len = strlen(unescaped);
+	completed = !strncmp(words[0], unescaped, typed_len);
+	afree(unescaped, ATEMP);
+
+	/* STRLEN(words[0]) is at least the common prefix */
+	nlen = x_longest_prefix(nwords, words);
+
+	/* copy the candidate list out of the (transient) ATEMP area */
+	comp_menu.words = alloc2(nwords, sizeof(char *), AEDIT);
+	for (i = 0; i < nwords; i++)
+		strdupx(comp_menu.words[i], words[i], AEDIT);
+	comp_menu.nwords = nwords;
+	comp_menu.start = start;
+	comp_menu.shown = NULL;
+	comp_menu.shown_len = 0;
+	comp_menu.active = Ja;
+
+	if (completed && (size_t)nlen > typed_len) {
+		/* extend to the common prefix, don't replace it yet */
+		wlen = (size_t)nlen;
+		comp_menu.index = -1;
+	} else {
+		/* nothing to extend: show the first candidate */
+		wlen = strlen(words[0]);
+		comp_menu.index = 0;
+	}
+
+	if (!x_comp_menu_show(start, (size_t)olen, words[0], wlen)) {
+		x_comp_menu_reset();
+		x_free_words(nwords, words);
+		return;
+	}
+	x_comp_menu_capture();
+	x_free_words(nwords, words);
+
+	/* Shift-Tab on a fresh session starts from the last candidate */
+	if (dir < 0)
+		x_comp_menu_step(-1);
 }
 
 /*-

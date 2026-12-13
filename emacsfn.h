@@ -39,6 +39,8 @@ FN(comment, "comment", 0)
 FN(comp_comm, "complete-command", 0)
 FN(comp_file, "complete-file", 0)
 FN(comp_list, "complete-list", 0)
+FN(comp_menu, "menu-complete", 0)
+FN(comp_menu_back, "menu-complete-backward", 0)
 FN(complete, "complete", 0)
 #ifdef DF
 FN(debug_buf, "debug-buffer", 0)
